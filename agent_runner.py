@@ -1,120 +1,127 @@
-# agent_runner.py
-import os
-import asyncio
-import json
-import re
-from dotenv import load_dotenv
-from browser_use import Agent, Browser, BrowserConfig
-from langchain_openai import ChatOpenAI
+import pandas as pd
+from geopy.geocoders import Nominatim
+from geopy.distance import geodesic
+from datetime import datetime
+import io
+import requests
+import math
+import time
 
-# Força headless (opcional, mas ajuda em servidor)
-os.environ["HEADLESS"] = "true"
+# CONFIGURAÇÕES DA NASA
+MAP_KEY = "726197e101f0722ba6a0f1a054c6a5ad"
+SOURCE = "VIIRS_SNPP_NRT" 
 
-load_dotenv()
+# ---------------------------------------------------------
+# CÁLCULO DE DIREÇÃO
+# ---------------------------------------------------------
+def get_direction(lat1, lon1, lat2, lon2):
+    lat1_rad = math.radians(lat1)
+    lat2_rad = math.radians(lat2)
+    diff_lon = math.radians(lon2 - lon1)
 
+    x = math.sin(diff_lon) * math.cos(lat2_rad)
+    y = math.cos(lat1_rad) * math.sin(lat2_rad) - (math.sin(lat1_rad) * math.cos(lat2_rad) * math.cos(diff_lon))
 
-def _extract_final_text_from_history(history) -> str:
-    """
-    history = AgentHistoryList(...)
-    Extrai o texto final do agente a partir da string de history.
-    Prioridade:
-      1) 'done': {'text': '...'}
-      2) extracted_content='...' do último ActionResult
-    """
-    raw = str(history)
+    initial_bearing = math.atan2(x, y)
+    initial_bearing = math.degrees(initial_bearing)
+    compass_bearing = (initial_bearing + 360) % 360
 
-    # 1) Tenta pegar o texto do 'done': {'text': '...'}
-    done_matches = re.findall(
-        r"done'\s*:\s*\{\s*'text':\s*'(.*?)',\s*'success'",
-        raw,
-        re.DOTALL,
-    )
-    if done_matches:
-        text = done_matches[-1]
-        # arruma quebras de linha escapadas
-        return text.replace("\\n", "\n").strip()
+    dirs = ["Norte", "Nordeste", "Leste", "Sudeste", "Sul", "Sudoeste", "Oeste", "Noroeste"]
+    index = round(compass_bearing / 45) % 8
+    return dirs[index]
 
-    # 2) Fallback: tenta pegar o último extracted_content='...'
-    extracted_matches = re.findall(
-        r"extracted_content='(.*?)'",
-        raw,
-        re.DOTALL,
-    )
-    if extracted_matches:
-        text = extracted_matches[-1]
-        return text.replace("\\n", "\n").strip()
-
-    # 3) Se nada der certo, devolve tudo
-    return raw
-
-
-async def run_browser_use_task_async(task: str) -> str:
-    """
-    Roda o Agent do browser_use com o prompt recebido
-    e retorna um texto já formatado em PT
-    (SIM/NÃO + motivo + cidades).
-    """
-
-    browser_config = BrowserConfig(headless=True)
-    browser = Browser(config=browser_config)
-
-    llm = ChatOpenAI(model="gpt-4o")
-
-    agent = Agent(
-        task=task,
-        llm=llm,
-        browser=browser,
-    )
-
-    history = await agent.run()   # <- AgentHistoryList
-
-    # Boa prática: fechar o browser depois de usar
-    await browser.close()
-
-    # Extrai o texto final (que DEVE ser o JSON puro)
-    full_answer = _extract_final_text_from_history(history).strip()
-
-    # 🔹 Tenta interpretar o resultado como JSON (contrato que forçamos no prompt)
+# ---------------------------------------------------------
+# FUNÇÃO AUXILIAR: DESCOBRIR NOME DA CIDADE
+# ---------------------------------------------------------
+def get_location_name(geolocator, lat, lon):
     try:
-        data = json.loads(full_answer)
+        # Timeout curto para não travar se demorar
+        location = geolocator.reverse((lat, lon), exactly_one=True, language='pt', timeout=2)
+        if location:
+            addr = location.raw.get('address', {})
+            # Prioridade: Cidade -> Vila -> Condado -> Estrada
+            return addr.get('city') or addr.get('town') or addr.get('village') or addr.get('hamlet') or addr.get('county') or "Área Remota"
+    except:
+        return "Local Desconhecido"
+    return "Local Desconhecido"
 
-        # Esperamos esse formato:
-        # {
-        #   "pode_queimar": true | false | null,
-        #   "motivo": "string",
-        #   "cidades_com_aviso": ["Aransas", "Archer", ...]
-        # }
-        pode = data.get("pode_queimar", None)
-        motivo = data.get("motivo", "")
-        cidades = data.get("cidades_com_aviso", [])
+# ---------------------------------------------------------
+# FUNÇÃO PRINCIPAL
+# ---------------------------------------------------------
+def run_browser_use_task(location: str) -> str:
+    try:
+        print(f"\n>>> 🌍 INICIANDO RASTREADOR: {location}")
+        
+        geolocator = Nominatim(user_agent="nasa_fire_tracker_v5")
+        loc_data = geolocator.geocode(location)
+        
+        if not loc_data:
+            return "UNKNOWN|Cidade não encontrada."
+            
+        user_coords = (loc_data.latitude, loc_data.longitude)
+        
+        # Baixar dados
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        api_url = f"https://firms.modaps.eosdis.nasa.gov/usfs/api/area/csv/{MAP_KEY}/{SOURCE}/world/1"
+        response = requests.get(api_url)
+        
+        if response.status_code != 200: return f"ERROR|Erro NASA: {response.status_code}"
 
-        if pode is True:
-            status = "SIM, PODE QUEIMAR."
-        elif pode is False:
-            status = "NÃO, NÃO PODE QUEIMAR."
+        # Filtragem
+        df = pd.read_csv(io.StringIO(response.text))
+        lat, lon = user_coords
+        
+        # Filtro inicial de área
+        nearby_df = df[
+            (df['latitude'] >= lat - 1) & (df['latitude'] <= lat + 1) &
+            (df['longitude'] >= lon - 1) & (df['longitude'] <= lon + 1)
+        ]
+
+        fires_nearby = []
+        for index, row in nearby_df.iterrows():
+            fire_coords = (row['latitude'], row['longitude'])
+            dist_km = geodesic(user_coords, fire_coords).km
+            
+            if dist_km <= 50:
+                direcao = get_direction(lat, lon, row['latitude'], row['longitude'])
+                fires_nearby.append({
+                    "dist": round(dist_km, 1),
+                    "dir": direcao,
+                    "lat": row['latitude'],
+                    "lon": row['longitude']
+                })
+
+        fires_nearby.sort(key=lambda x: x['dist'])
+        count = len(fires_nearby)
+        
+        if count == 0:
+            return f"FIRE_SAFE|Nenhum foco num raio de 50km."
+        
+        # --- AQUI ESTÁ A MUDANÇA PARA LISTA DETALHADA ---
+        # Pegamos os top 5 e buscamos o nome para CADA UM
+        formatted_list = []
+        
+        print("🗺️ Detalhando locais próximos...")
+        
+        # Pega até 5 focos para não demorar muito na geocodificação
+        top_fires = fires_nearby[:5]
+        
+        for fire in top_fires:
+            city_name = get_location_name(geolocator, fire['lat'], fire['lon'])
+            # Formato: "42.2km ao Norte (Perto de Midlothian)"
+            item = f"{fire['dist']}km ao {fire['dir']} (Perto de {city_name})"
+            formatted_list.append(item)
+            # Pequena pausa para não bloquear a API de mapas
+            time.sleep(0.5)
+
+        # Usamos "||" como separador para o app.py saber que é uma lista
+        detalhes_str = "||".join(formatted_list)
+        
+        if count > 20:
+            return f"FIRE_RISK_EXTREME|{detalhes_str}"
         else:
-            status = "NÃO FOI POSSÍVEL DETERMINAR SE PODE QUEIMAR."
+            return f"FIRE_RISK_HIGH|{detalhes_str}"
 
-        if isinstance(cidades, list):
-            cidades_txt = ", ".join(cidades) if cidades else "Nenhuma cidade com aviso de queimada retornada."
-        else:
-            # se vier algo estranho, só mostra como string
-            cidades_txt = str(cidades)
-
-        # Resposta final que você mostra na tela
-        return (
-            f"{status}\n\n"
-            f"Motivo: {motivo}\n"
-            f"Cidades com aviso de queimada: {cidades_txt}"
-        )
-
-    except json.JSONDecodeError:
-        # Se o Agent não respeitar o formato, devolve o texto cru
-        return full_answer
-
-
-def run_browser_use_task(task: str) -> str:
-    """
-    Versão síncrona para ser chamada pelo Flask (app.py).
-    """
-    return asyncio.run(run_browser_use_task_async(task))
+    except Exception as e:
+        print(f"❌ ERRO: {e}")
+        return f"ERROR|{str(e)}"
